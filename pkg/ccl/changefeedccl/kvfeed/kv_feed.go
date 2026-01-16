@@ -105,6 +105,10 @@ type Config struct {
 	// granularity.
 	WithFrontierQuantize time.Duration
 
+	// ResolvedInterval specifies the frequency at which resolved timestamps
+	// should be emitted during backfill scans. If zero, defaults to 10 seconds.
+	ResolvedInterval time.Duration
+
 	// Knobs are kvfeed testing knobs.
 	Knobs TestingKnobs
 
@@ -142,6 +146,7 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg.SchemaChangeEvents, cfg.SchemaChangePolicy,
 		cfg.NeedsInitialScan, cfg.WithDiff, cfg.WithFiltering, cfg.WithBulkDelivery,
 		cfg.WithFrontierQuantize,
+		cfg.ResolvedInterval,
 		cfg.ConsumerID,
 		cfg.InitialHighWater, cfg.InitialSpanTimePairs, cfg.EndTime,
 		cfg.Codec,
@@ -272,6 +277,7 @@ type kvFeed struct {
 	endTime              hlc.Timestamp
 	writer               kvevent.Writer
 	codec                keys.SQLCodec
+	resolvedInterval     time.Duration
 
 	onBackfillCallback func() func()
 	rangeObserver      kvcoord.RangeObserver
@@ -297,6 +303,7 @@ func newKVFeed(
 	schemaChangePolicy changefeedbase.SchemaChangePolicy,
 	withInitialBackfill, withDiff, withFiltering, withBulkDelivery bool,
 	withFrontierQuantize time.Duration,
+	resolvedInterval time.Duration,
 	consumerID int64,
 	initialHighWater hlc.Timestamp,
 	initialSpanTimePairs []kvcoord.SpanTimePair,
@@ -319,6 +326,7 @@ func newKVFeed(
 		withFiltering:        withFiltering,
 		withFrontierQuantize: withFrontierQuantize,
 		withBulkDelivery:     withBulkDelivery,
+		resolvedInterval:     resolvedInterval,
 		consumerID:           consumerID,
 		initialHighWater:     initialHighWater,
 		endTime:              endTime,
@@ -574,11 +582,12 @@ func (f *kvFeed) scanIfShould(
 		boundaryType = jobspb.ResolvedSpan_EXIT
 	}
 	if err := f.scanner.Scan(ctx, f.writer, scanConfig{
-		Spans:     spansToBackfill.Slice(),
-		Timestamp: scanTime,
-		WithDiff:  !isInitialScan && f.withDiff,
-		Knobs:     f.knobs,
-		Boundary:  boundaryType,
+		Spans:            spansToBackfill.Slice(),
+		Timestamp:        scanTime,
+		WithDiff:         !isInitialScan && f.withDiff,
+		Knobs:            f.knobs,
+		Boundary:         boundaryType,
+		ResolvedInterval: f.resolvedInterval,
 	}); err != nil {
 		return nil, hlc.Timestamp{}, err
 	}

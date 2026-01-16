@@ -7,6 +7,7 @@ package kvfeed
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/cockroachdb/cockroach/pkg/util/limit"
 	"github.com/cockroachdb/cockroach/pkg/util/log"
 	"github.com/cockroachdb/cockroach/pkg/util/retry"
+	"github.com/cockroachdb/cockroach/pkg/util/span"
 	"github.com/cockroachdb/cockroach/pkg/util/timeutil"
 	"github.com/cockroachdb/cockroach/pkg/util/tracing"
 	"github.com/cockroachdb/crlib/crtime"
@@ -36,11 +38,12 @@ import (
 )
 
 type scanConfig struct {
-	Spans     []roachpb.Span
-	Timestamp hlc.Timestamp
-	WithDiff  bool
-	Knobs     TestingKnobs
-	Boundary  jobspb.ResolvedSpan_BoundaryType
+	Spans            []roachpb.Span
+	Timestamp        hlc.Timestamp
+	WithDiff         bool
+	Knobs            TestingKnobs
+	Boundary         jobspb.ResolvedSpan_BoundaryType
+	ResolvedInterval time.Duration
 }
 
 type kvScanner interface {
@@ -75,6 +78,23 @@ func (p *scanRequestScanner) Scan(ctx context.Context, sink kvevent.Writer, cfg 
 	spans, numNodesHint, err := getRangesToProcess(ctx, distSender, cfg.Spans)
 	if err != nil {
 		return err
+	}
+
+	// Create a concurrent frontier to track backfill progress
+	backfillFrontier, err := span.MakeFrontier(cfg.Spans...)
+	if err != nil {
+		return err
+	}
+	backfillFrontier = span.MakeConcurrentFrontier(backfillFrontier)
+
+	// Track last emission time for rate limiting
+	var lastEmitMu sync.Mutex
+	lastEmitTime := timeutil.Now()
+
+	// Use configured resolved interval, defaulting to 10s if not set
+	emitInterval := cfg.ResolvedInterval
+	if emitInterval == 0 {
+		emitInterval = 10 * time.Second
 	}
 
 	var backfillDec, backfillClear func()
@@ -119,6 +139,48 @@ func (p *scanRequestScanner) Scan(ctx context.Context, sink kvevent.Writer, cfg 
 			if backfillDec != nil {
 				backfillDec()
 			}
+
+			// Forward frontier and potentially emit aggregate resolved timestamp
+			if err == nil {
+				// Forward this span to the backfill timestamp since it's complete
+				if _, fwdErr := backfillFrontier.Forward(span, cfg.Timestamp); fwdErr != nil {
+					log.Changefeed.Warningf(ctx, "failed to forward backfill frontier: %v", fwdErr)
+				}
+
+				// Rate-limited emission of aggregate resolved timestamp
+				shouldEmit := func() bool {
+					lastEmitMu.Lock()
+					defer lastEmitMu.Unlock()
+					emit := timeutil.Since(lastEmitTime) >= emitInterval
+					if emit {
+						lastEmitTime = timeutil.Now()
+					}
+					return emit
+				}()
+
+				if shouldEmit {
+					// Get the minimum timestamp across all completed ranges
+					minTS := backfillFrontier.Frontier()
+					if !minTS.IsEmpty() {
+						// Emit a resolved timestamp covering all target spans at the minimum completed timestamp
+						// This tells consumers "we've seen all data up to minTS across the scanned area"
+						for _, targetSpan := range cfg.Spans {
+							if emitErr := sink.Add(ctx, kvevent.NewBackfillResolvedEvent(
+								targetSpan,
+								minTS,
+								jobspb.ResolvedSpan_NONE, // Not a boundary, just progress
+							)); emitErr != nil {
+								log.Changefeed.Warningf(ctx, "failed to emit backfill progress resolved: %v", emitErr)
+							}
+						}
+						if log.V(2) {
+							log.Changefeed.Infof(ctx, "emitted backfill progress: %d/%d ranges complete, frontier at %s",
+								finished, len(spans), minTS)
+						}
+					}
+				}
+			}
+
 			if log.V(2) {
 				log.Changefeed.Infof(ctx, `exported %d of %d: %v`, finished, len(spans), err)
 			}
